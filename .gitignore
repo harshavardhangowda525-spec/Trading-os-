@@ -1,0 +1,47 @@
+# Secrets & Environment Variables — NEVER COMMIT
+.env
+*.env
+!*.env.example
+local.properties
+keystore.properties
+*.jks
+*.keystore
+*.pem
+*.key
+
+# Android / Gradle Build Outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/captures/
+android/.cxx/
+android/.idea/
+*.iml
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Note: keep release/deliverable APK only if explicitly tracked, otherwise build/outputs holds generated APKs
+!dist/*.apk
+
+# Python Backend & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+backend/.venv/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/

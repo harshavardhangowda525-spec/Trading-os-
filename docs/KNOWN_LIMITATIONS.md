@@ -1,0 +1,10 @@
+# Known Limitations
+
+In accordance with TradeOS AI's transparency and engineering honesty requirements, the following platform and market-structure limitations apply:
+
+1. **Simulated Paper Execution Only:** TradeOS AI does **not** place real-money orders. Simulated fills model slippage (`>= 3 bps` scaled by ATR%) and volume participation (`<= 5%` of bar volume), but real-world order-book queue priority, market impact during flash crashes, and broker RMS rejections cannot be perfectly replicated from OHLCV data alone.
+2. **Intra-Candle Stop-Loss vs Target Ordering:** When historical or 15-minute candle data shows a bar's `[low, high]` range breaching **both** the simulated stop-loss and target without tick-by-tick sequence data, `SimulatedBrokerEngine` applies a documented **conservative stop-loss-first assumption** (`SIMULATED_STOP_LOSS_CONSERVATIVE_TIEBREAK`).
+3. **Android OS Background & Power Restrictions:** TradeOS AI runs a visible `MarketMonitorForegroundService` with network auto-recovery. However, Android Doze mode, aggressive OEM battery killers (e.g., Xiaomi MIUI, Samsung OneUI sleeping apps, Lenovo battery saver), device shutdown, OS force-stop, or sustained Wi-Fi/LTE outages **will** interrupt live monitoring until connectivity/power resumes. Keep the tablet connected to continuous power and exempt TradeOS AI from battery optimization for full-session monitoring.
+4. **Zerodha Kite Daily Token Expiry:** Per SEBI and Zerodha Kite Connect v3 security regulations, `access_token` sessions expire daily (typically around `06:00 IST`) and require fresh user-authenticated login; passwords/OTPs/TOTPs cannot and must not be automated.
+5. **Uncalibrated LLM Confidence Estimates:** Raw numerical confidence values returned by Claude models are treated and labelled as **`UNCALIBRATED`** until at least 30 resolved AI-assisted simulated trades have been evaluated.
+6. **Small-Sample Statistical Variance:** Performance Analytics explicitly displays an **`UNVERIFIED SAMPLE`** warning whenever fewer than 30 closed simulated trades exist. Never infer live edge from short sample runs.
