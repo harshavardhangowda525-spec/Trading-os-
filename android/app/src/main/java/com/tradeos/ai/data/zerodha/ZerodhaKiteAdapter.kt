@@ -7,6 +7,9 @@ import com.tradeos.ai.core.model.DataSourceTag
 import com.tradeos.ai.core.model.InstrumentInfo
 import com.tradeos.ai.core.model.MarketTick
 import com.tradeos.ai.core.model.Timeframe
+import com.tradeos.ai.core.network.LiteHttpClient
+import com.tradeos.ai.core.network.LiteWebSocketClient
+import com.tradeos.ai.core.time.NseSessionCalendar
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -21,54 +24,29 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import okhttp3.FormBody
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
-import okio.ByteString
 import java.io.BufferedReader
 import java.io.StringReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
-import java.time.OffsetDateTime
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
-import java.util.concurrent.TimeUnit
+import java.text.SimpleDateFormat
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Authorised Zerodha Kite Connect v3 Market Data Adapter (Section 5).
- *
- * SECURITY & COMPLIANCE GUARANTEES:
- * 1. Uses ONLY documented Kite Connect v3 read-only market data endpoints (/instruments, /quote, /instruments/historical, wss://ws.kite.trade).
- * 2. Contains ZERO order-placement endpoints (/orders endpoints are completely absent by design).
- * 3. Performs ZERO password/OTP/TOTP automation; authentication uses official OAuth login URL + request_token exchange.
- * 4. Dynamically resolves NSE:NIFTYBEES instrument_token.
- * 5. Never fabricates live market prices; switches to explicit OFFLINE_REPLAY when credentials are absent or expired.
+ * Authorised Zerodha Kite Connect v3 Market Data Adapter (API 21+ Ultra-Lite Edition).
+ * Uses zero-bloat native HTTPS & RFC-6455 WebSocket transport; contains ZERO live-order endpoints.
  */
 class ZerodhaKiteAdapter(
     private val baseUrl: String = "https://api.kite.trade",
     private val wsBaseUrl: String = "wss://ws.kite.trade",
-    private val httpClient: OkHttpClient = defaultOkHttpClient(),
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO)
 ) {
     companion object {
         private const val KITE_VERSION = "3"
-        private const val MIN_HISTORICAL_INTERVAL_MS = 350L // Respects Kite 3 req/sec historical rate limit
-        private const val MIN_QUOTE_INTERVAL_MS = 110L      // Respects Kite 10 req/sec quote rate limit
-
-        private val KITE_DATE_PARAM_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-
-        fun defaultOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .pingInterval(20, TimeUnit.SECONDS)
-            .build()
+        private const val MIN_HISTORICAL_INTERVAL_MS = 350L
+        private const val MIN_QUOTE_INTERVAL_MS = 110L
 
         fun computeSessionChecksum(apiKey: String, requestToken: String, apiSecret: String): String {
             val digest = MessageDigest.getInstance("SHA-256")
@@ -76,19 +54,12 @@ class ZerodhaKiteAdapter(
             return bytes.joinToString("") { "%02x".format(it) }
         }
 
-        /**
-         * Parses official Kite Connect v3 binary WebSocket frames (Big-Endian).
-         * Supports LTP (8B), Index/Quote (28B/44B), and Full (184B) packets; prices are in paise (1/100 INR).
-         */
         fun parseBinaryTickPacket(
             bytes: ByteArray,
             symbolResolver: (Long) -> String = { "NIFTYBEES" },
             receivedAtMs: Long = System.currentTimeMillis()
         ): List<MarketTick> {
-            if (bytes.size <= 2) {
-                // 1-byte heartbeat ping frame from Kite Ticker
-                return emptyList()
-            }
+            if (bytes.size <= 2) return emptyList()
             val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
             val numPackets = (buf.short.toInt() and 0xFFFF)
             val ticks = ArrayList<MarketTick>(numPackets)
@@ -111,25 +82,15 @@ class ZerodhaKiteAdapter(
                     ltq = (buf.int.toLong() and 0xFFFFFFFFL)
                     avgPrice = buf.int.toDouble() / 100.0
                     cumVolume = (buf.int.toLong() and 0xFFFFFFFFL)
-                    buf.int // total buy qty
-                    buf.int // total sell qty
-                    buf.int // open
-                    buf.int // high
-                    buf.int // low
-                    buf.int // close
+                    repeat(6) { buf.int }
                 }
-
                 if (packetLen >= 64) {
-                    buf.int // last traded timestamp
-                    buf.int // oi
-                    buf.int // oi day high
-                    buf.int // oi day low
+                    repeat(4) { buf.int }
                     val exchEpochSec = (buf.int.toLong() and 0xFFFFFFFFL)
                     if (exchEpochSec > 1_000_000_000L) {
                         exchangeTsMs = exchEpochSec * 1000L
                     }
                 }
-
                 if (lastPriceInr > 0.0) {
                     ticks.add(
                         MarketTick(
@@ -182,7 +143,7 @@ class ZerodhaKiteAdapter(
     @Volatile private var accessToken: String = ""
     @Volatile private var resolvedNiftyBees: InstrumentInfo? = null
 
-    private var webSocket: WebSocket? = null
+    private var webSocket: LiteWebSocketClient? = null
     private var reconnectJob: Job? = null
     private val shouldStayConnected = AtomicBoolean(false)
     private val reconnectAttempts = AtomicInteger(0)
@@ -208,10 +169,6 @@ class ZerodhaKiteAdapter(
         return "https://kite.zerodha.com/connect/login?v=3&api_key=${customApiKey.trim()}"
     }
 
-    /**
-     * Exchanges an authorised OAuth request_token for an access_token via official POST /session/token.
-     * Prefer executing this on the protected TradeOS Backend whenever deployed.
-     */
     suspend fun exchangeRequestToken(
         kiteApiKey: String,
         requestToken: String,
@@ -221,38 +178,27 @@ class ZerodhaKiteAdapter(
             return@withContext AdapterResult.CredentialsMissing("API key, request_token, and API secret are required.")
         }
         val checksum = computeSessionChecksum(kiteApiKey.trim(), requestToken.trim(), kiteApiSecret.trim())
-        val form = FormBody.Builder()
-            .add("api_key", kiteApiKey.trim())
-            .add("request_token", requestToken.trim())
-            .add("checksum", checksum)
-            .build()
-
-        val req = Request.Builder()
-            .url("$baseUrl/session/token")
-            .header("X-Kite-Version", KITE_VERSION)
-            .post(form)
-            .build()
-
         try {
-            httpClient.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    return@withContext mapHttpError(resp.code, body)
-                }
-                val root = JsonParser.parseString(body).asJsonObject
-                val token = root.getAsJsonObject("data")?.get("access_token")?.asString
-                    ?: return@withContext AdapterResult.Failure(resp.code, "Missing access_token in Kite response.")
-                configureCredentials(kiteApiKey, token)
-                AdapterResult.Success(token)
-            }
+            val resp = LiteHttpClient.postForm(
+                url = "$baseUrl/session/token",
+                formFields = mapOf(
+                    "api_key" to kiteApiKey.trim(),
+                    "request_token" to requestToken.trim(),
+                    "checksum" to checksum
+                ),
+                headers = mapOf("X-Kite-Version" to KITE_VERSION)
+            )
+            if (!resp.isSuccessful) return@withContext mapHttpError(resp.code, resp.body)
+            val root = JsonParser.parseString(resp.body).asJsonObject
+            val token = root.getAsJsonObject("data")?.get("access_token")?.asString
+                ?: return@withContext AdapterResult.Failure(resp.code, "Missing access_token in Kite response.")
+            configureCredentials(kiteApiKey, token)
+            AdapterResult.Success(token)
         } catch (e: Exception) {
             AdapterResult.Failure(null, "Network error during session exchange: ${e.message}")
         }
     }
 
-    /**
-     * Dynamically resolves NSE:NIFTYBEES from Zerodha's official /instruments/NSE CSV dump.
-     */
     suspend fun resolveNiftyBeesInstrument(
         exchange: String = "NSE",
         symbol: String = "NIFTYBEES"
@@ -265,21 +211,15 @@ class ZerodhaKiteAdapter(
         if (!hasCredentials()) {
             return@withContext AdapterResult.CredentialsMissing("Zerodha Kite credentials unavailable; operating in offline replay mode.")
         }
-
         throttleQuoteRateLimit()
-        val req = authorizedGet("$baseUrl/instruments/$exchange")
         try {
-            httpClient.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    return@withContext mapHttpError(resp.code, body)
-                }
-                val parsed = parseInstrumentCsv(body, exchange, symbol)
-                    ?: return@withContext AdapterResult.Failure(resp.code, "Instrument $exchange:$symbol not found in Kite dump.")
-                resolvedNiftyBees = parsed
-                _connectionHealth.value = ConnectionHealth.CONNECTED
-                AdapterResult.Success(parsed)
-            }
+            val resp = LiteHttpClient.get("$baseUrl/instruments/$exchange", authHeaders())
+            if (!resp.isSuccessful) return@withContext mapHttpError(resp.code, resp.body)
+            val parsed = parseInstrumentCsv(resp.body, exchange, symbol)
+                ?: return@withContext AdapterResult.Failure(resp.code, "Instrument $exchange:$symbol not found in Kite dump.")
+            resolvedNiftyBees = parsed
+            _connectionHealth.value = ConnectionHealth.CONNECTED
+            AdapterResult.Success(parsed)
         } catch (e: Exception) {
             AdapterResult.Failure(null, "Instrument discovery failed: ${e.message}")
         }
@@ -296,7 +236,6 @@ class ZerodhaKiteAdapter(
         val lotIdx = header.indexOf("lot_size")
         val typeIdx = header.indexOf("instrument_type")
         val exchIdx = header.indexOf("exchange")
-
         if (tokenIdx < 0 || symIdx < 0) return null
 
         var line: String?
@@ -304,7 +243,7 @@ class ZerodhaKiteAdapter(
             val cols = splitCsvLine(line!!)
             if (cols.size <= maxOf(tokenIdx, symIdx)) continue
             val sym = cols[symIdx].trim().removeSurrounding("\"")
-            val exch = if (exchIdx >= 0 && exchIdx < cols.size) cols[exchIdx].trim().removeSurrounding("\"") else targetExchange
+            val exch = if (exchIdx in cols.indices) cols[exchIdx].trim().removeSurrounding("\"") else targetExchange
             if (sym.equals(targetSymbol, ignoreCase = true) && exch.equals(targetExchange, ignoreCase = true)) {
                 val instToken = cols[tokenIdx].trim().toLongOrNull() ?: continue
                 val exchToken = if (exchTokenIdx in cols.indices) cols[exchTokenIdx].trim().toLongOrNull() ?: 0L else 0L
@@ -329,22 +268,18 @@ class ZerodhaKiteAdapter(
         return null
     }
 
-    /**
-     * Fetches historical OHLCV candlesticks via official Kite Connect v3 historical API.
-     */
     suspend fun fetchHistoricalCandles(
         instrumentToken: Long,
         symbol: String = "NIFTYBEES",
         exchange: String = "NSE",
         timeframe: Timeframe,
-        fromIst: ZonedDateTime,
-        toIst: ZonedDateTime
+        fromEpochMs: Long,
+        toEpochMs: Long
     ): AdapterResult<List<Candle>> = withContext(Dispatchers.IO) {
         if (!hasCredentials()) {
             return@withContext AdapterResult.CredentialsMissing("Zerodha credentials not configured.")
         }
         throttleHistoricalRateLimit()
-
         val kiteInterval = when (timeframe) {
             Timeframe.M5 -> "5minute"
             Timeframe.M15 -> "15minute"
@@ -352,32 +287,22 @@ class ZerodhaKiteAdapter(
             Timeframe.H1 -> "60minute"
             Timeframe.D1 -> "day"
         }
-
-        val url = ("$baseUrl/instruments/historical/$instrumentToken/$kiteInterval".toHttpUrlOrNull()
-            ?: return@withContext AdapterResult.Failure(null, "Invalid historical URL"))
-            .newBuilder()
-            .addQueryParameter("from", fromIst.format(KITE_DATE_PARAM_FMT))
-            .addQueryParameter("to", toIst.format(KITE_DATE_PARAM_FMT))
-            .build()
-
-        val req = authorizedGet(url.toString())
+        val fromStr = LiteHttpClient.encodeQueryParam(NseSessionCalendar.formatKiteQueryParam(fromEpochMs))
+        val toStr = LiteHttpClient.encodeQueryParam(NseSessionCalendar.formatKiteQueryParam(toEpochMs))
+        val url = "$baseUrl/instruments/historical/$instrumentToken/$kiteInterval?from=$fromStr&to=$toStr"
         try {
-            httpClient.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    return@withContext mapHttpError(resp.code, body)
-                }
-                val candles = parseHistoricalCandlesJson(
-                    jsonText = body,
-                    instrumentToken = instrumentToken,
-                    symbol = symbol,
-                    exchange = exchange,
-                    timeframe = timeframe,
-                    nowMs = System.currentTimeMillis()
-                )
-                _connectionHealth.value = ConnectionHealth.CONNECTED
-                AdapterResult.Success(candles)
-            }
+            val resp = LiteHttpClient.get(url, authHeaders())
+            if (!resp.isSuccessful) return@withContext mapHttpError(resp.code, resp.body)
+            val candles = parseHistoricalCandlesJson(
+                jsonText = resp.body,
+                instrumentToken = instrumentToken,
+                symbol = symbol,
+                exchange = exchange,
+                timeframe = timeframe,
+                nowMs = System.currentTimeMillis()
+            )
+            _connectionHealth.value = ConnectionHealth.CONNECTED
+            AdapterResult.Success(candles)
         } catch (e: Exception) {
             AdapterResult.Failure(null, "Historical fetch error: ${e.message}")
         }
@@ -400,11 +325,6 @@ class ZerodhaKiteAdapter(
             val tsStr = arr[0].asString
             val openMs = parseKiteTimestampMs(tsStr) ?: continue
             val closeMs = openMs + timeframe.durationMs
-            val o = arr[1].asDouble
-            val h = arr[2].asDouble
-            val l = arr[3].asDouble
-            val c = arr[4].asDouble
-            val v = arr[5].asLong
             val candle = Candle(
                 instrumentToken = instrumentToken,
                 symbol = symbol,
@@ -412,24 +332,19 @@ class ZerodhaKiteAdapter(
                 timeframe = timeframe,
                 openTimeMs = openMs,
                 closeTimeMs = closeMs,
-                open = o,
-                high = h,
-                low = l,
-                close = c,
-                volume = v,
+                open = arr[1].asDouble,
+                high = arr[2].asDouble,
+                low = arr[3].asDouble,
+                close = arr[4].asDouble,
+                volume = arr[5].asLong,
                 dataSource = DataSourceTag.ZERODHA_HISTORICAL,
                 isComplete = closeMs <= nowMs
             )
-            if (candle.isValid()) {
-                result.add(candle)
-            }
+            if (candle.isValid()) result.add(candle)
         }
         return result
     }
 
-    /**
-     * Fetches current Last Traded Price (LTP) and cumulative volume for NSE:NIFTYBEES.
-     */
     suspend fun fetchQuote(exchange: String = "NSE", symbol: String = "NIFTYBEES"): AdapterResult<QuoteSnapshot> =
         withContext(Dispatchers.IO) {
             if (!hasCredentials()) {
@@ -437,50 +352,27 @@ class ZerodhaKiteAdapter(
             }
             throttleQuoteRateLimit()
             val key = "$exchange:$symbol"
-            val url = ("$baseUrl/quote".toHttpUrlOrNull()
-                ?: return@withContext AdapterResult.Failure(null, "Invalid quote URL"))
-                .newBuilder()
-                .addQueryParameter("i", key)
-                .build()
-
+            val url = "$baseUrl/quote?i=${LiteHttpClient.encodeQueryParam(key)}"
             try {
-                httpClient.newCall(authorizedGet(url.toString())).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        return@withContext mapHttpError(resp.code, body)
-                    }
-                    val dataObj = JsonParser.parseString(body).asJsonObject
-                        .getAsJsonObject("data")
-                        ?.getAsJsonObject(key)
-                        ?: return@withContext AdapterResult.Failure(resp.code, "Missing quote payload for $key")
+                val resp = LiteHttpClient.get(url, authHeaders())
+                if (!resp.isSuccessful) return@withContext mapHttpError(resp.code, resp.body)
+                val dataObj = JsonParser.parseString(resp.body).asJsonObject
+                    .getAsJsonObject("data")
+                    ?.getAsJsonObject(key)
+                    ?: return@withContext AdapterResult.Failure(resp.code, "Missing quote payload for $key")
 
-                    val token = dataObj.get("instrument_token")?.asLong ?: 0L
-                    val ltp = dataObj.get("last_price")?.asDouble ?: 0.0
-                    val vol = dataObj.get("volume")?.asLong ?: 0L
-                    val avg = dataObj.get("average_price")?.asDouble ?: ltp
-                    if (ltp <= 0.0) {
-                        return@withContext AdapterResult.Failure(resp.code, "Invalid zero LTP returned for $key")
-                    }
-                    _connectionHealth.value = ConnectionHealth.CONNECTED
-                    AdapterResult.Success(
-                        QuoteSnapshot(
-                            instrumentToken = token,
-                            symbol = symbol,
-                            lastPrice = ltp,
-                            volume = vol,
-                            averagePrice = avg,
-                            timestampMs = System.currentTimeMillis()
-                        )
-                    )
-                }
+                val token = dataObj.get("instrument_token")?.asLong ?: 0L
+                val ltp = dataObj.get("last_price")?.asDouble ?: 0.0
+                val vol = dataObj.get("volume")?.asLong ?: 0L
+                val avg = dataObj.get("average_price")?.asDouble ?: ltp
+                if (ltp <= 0.0) return@withContext AdapterResult.Failure(resp.code, "Invalid zero LTP for $key")
+                _connectionHealth.value = ConnectionHealth.CONNECTED
+                AdapterResult.Success(QuoteSnapshot(token, symbol, ltp, vol, avg, System.currentTimeMillis()))
             } catch (e: Exception) {
                 AdapterResult.Failure(null, "Quote fetch failed: ${e.message}")
             }
         }
 
-    /**
-     * Connects to official Kite WebSocket ticker and subscribes in `full` mode for NIFTYBEES.
-     */
     fun connectWebSocket(tokens: List<Long>) {
         if (!hasCredentials() || tokens.isEmpty()) {
             _connectionHealth.value = ConnectionHealth.OFFLINE_REPLAY
@@ -497,73 +389,53 @@ class ZerodhaKiteAdapter(
     fun disconnectWebSocket() {
         shouldStayConnected.set(false)
         reconnectJob?.cancel()
-        webSocket?.close(1000, "Client shutdown")
+        webSocket?.close()
         webSocket = null
-        if (hasCredentials()) {
-            _connectionHealth.value = ConnectionHealth.DISCONNECTED
-        } else {
-            _connectionHealth.value = ConnectionHealth.OFFLINE_REPLAY
-        }
+        _connectionHealth.value = if (hasCredentials()) ConnectionHealth.DISCONNECTED else ConnectionHealth.OFFLINE_REPLAY
     }
 
     private fun openSocketInternal() {
         val wsUrl = "$wsBaseUrl?api_key=$apiKey&access_token=$accessToken"
-        val req = Request.Builder().url(wsUrl).build()
-        webSocket?.cancel()
-        webSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
+        webSocket?.close()
+        val client = LiteWebSocketClient(
+            wsUrl = wsUrl,
+            onOpen = { ws ->
                 reconnectAttempts.set(0)
                 _connectionHealth.value = ConnectionHealth.CONNECTED
                 val tokenList = synchronized(subscribedTokens) { subscribedTokens.toList() }
                 if (tokenList.isNotEmpty()) {
                     val tokenArrayJson = tokenList.joinToString(",")
-                    webSocket.send("""{"a":"subscribe","v":[$tokenArrayJson]}""")
-                    webSocket.send("""{"a":"mode","v":["full",[$tokenArrayJson]]}""")
+                    ws.sendText("""{"a":"subscribe","v":[$tokenArrayJson]}""")
+                    ws.sendText("""{"a":"mode","v":["full",[$tokenArrayJson]]}""")
                 }
-            }
-
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            },
+            onBinaryMessage = { bytes ->
                 val parsed = parseBinaryTickPacket(
-                    bytes = bytes.toByteArray(),
+                    bytes = bytes,
                     symbolResolver = { tok ->
                         resolvedNiftyBees?.takeIf { it.instrumentToken == tok }?.tradingSymbol ?: "NIFTYBEES"
                     }
                 )
-                for (tick in parsed) {
-                    _tickStream.tryEmit(tick)
-                }
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                // Kite text messages carry error / session notices
+                for (tick in parsed) _tickStream.tryEmit(tick)
+            },
+            onTextMessage = { text ->
                 if (text.contains("TokenException", ignoreCase = true)) {
                     shouldStayConnected.set(false)
                     _connectionHealth.value = ConnectionHealth.SESSION_EXPIRED
                 }
-            }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(code, reason)
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (shouldStayConnected.get()) {
-                    scheduleReconnect()
-                }
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (response?.code == 403) {
+            },
+            onFailureOrClose = { code, _ ->
+                if (code == 403) {
                     shouldStayConnected.set(false)
                     _connectionHealth.value = ConnectionHealth.SESSION_EXPIRED
-                    return
-                }
-                if (shouldStayConnected.get()) {
+                } else if (shouldStayConnected.get()) {
                     _connectionHealth.value = ConnectionHealth.DEGRADED_RECONNECTING
                     scheduleReconnect()
                 }
             }
-        })
+        )
+        webSocket = client
+        client.connect()
     }
 
     private fun scheduleReconnect() {
@@ -578,13 +450,10 @@ class ZerodhaKiteAdapter(
         }
     }
 
-    private fun authorizedGet(url: String): Request =
-        Request.Builder()
-            .url(url)
-            .header("X-Kite-Version", KITE_VERSION)
-            .header("Authorization", "token $apiKey:$accessToken")
-            .get()
-            .build()
+    private fun authHeaders(): Map<String, String> = mapOf(
+        "X-Kite-Version" to KITE_VERSION,
+        "Authorization" to "token $apiKey:$accessToken"
+    )
 
     private suspend fun throttleHistoricalRateLimit() {
         rateMutex.withLock {
@@ -605,16 +474,8 @@ class ZerodhaKiteAdapter(
     }
 
     private fun mapHttpError(code: Int, body: String): AdapterResult<Nothing> {
-        val errorType = try {
-            JsonParser.parseString(body).asJsonObject.get("error_type")?.asString.orEmpty()
-        } catch (_: Exception) {
-            ""
-        }
-        val msg = try {
-            JsonParser.parseString(body).asJsonObject.get("message")?.asString ?: body.take(180)
-        } catch (_: Exception) {
-            body.take(180)
-        }
+        val errorType = runCatching { JsonParser.parseString(body).asJsonObject.get("error_type")?.asString.orEmpty() }.getOrDefault("")
+        val msg = runCatching { JsonParser.parseString(body).asJsonObject.get("message")?.asString ?: body.take(180) }.getOrDefault(body.take(180))
         return when {
             code == 403 || errorType.equals("TokenException", ignoreCase = true) -> {
                 _connectionHealth.value = ConnectionHealth.SESSION_EXPIRED
@@ -629,15 +490,13 @@ class ZerodhaKiteAdapter(
     }
 
     private fun parseKiteTimestampMs(tsStr: String): Long? {
+        // Normalize ISO "+05:30" -> "+0530" for SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ") (API 21+)
+        val normalized = tsStr.trim().replace(Regex("""([+-]\d{2}):(\d{2})$"""), "$1$2")
         return try {
-            OffsetDateTime.parse(tsStr).toInstant().toEpochMilli()
+            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
+            fmt.parse(normalized)?.time
         } catch (_: Exception) {
-            try {
-                val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssZ")
-                OffsetDateTime.parse(tsStr, fmt).toInstant().toEpochMilli()
-            } catch (_: Exception) {
-                null
-            }
+            null
         }
     }
 

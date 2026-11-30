@@ -1,40 +1,34 @@
 package com.tradeos.ai.core.time
 
-import java.time.DayOfWeek
-import java.time.Instant
-import java.time.LocalDate
-import java.time.LocalTime
-import java.time.ZoneId
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+import java.util.TimeZone
 
 /**
  * NSE (National Stock Exchange of India) market session calendar in Asia/Kolkata (IST).
- * Regular equity/ETF trading hours for NIFTYBEES: 09:15 IST to 15:30 IST, Monday–Friday
- * (excluding configured NSE exchange holidays).
+ * Uses zero-overhead `java.util.Calendar` & `TimeZone` (API 1+) instead of API-26 `java.time`
+ * so TradeOS AI runs natively on Android 5.0+ (API 21+) without 2 MB desugaring libraries!
  */
 object NseSessionCalendar {
 
-    val IST_ZONE: ZoneId = ZoneId.of("Asia/Kolkata")
-    val MARKET_OPEN_TIME: LocalTime = LocalTime.of(9, 15, 0)
-    val MARKET_CLOSE_TIME: LocalTime = LocalTime.of(15, 30, 0)
-    val PRE_OPEN_START: LocalTime = LocalTime.of(9, 0, 0)
+    val IST_TIMEZONE: TimeZone = TimeZone.getTimeZone("Asia/Kolkata")
+    private const val OPEN_MINUTES = 9 * 60 + 15   // 09:15 IST
+    private const val CLOSE_MINUTES = 15 * 60 + 30 // 15:30 IST
+    private const val PRE_OPEN_MINUTES = 9 * 60    // 09:00 IST
 
-    private val DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
-    private val TIMESTAMP_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss 'IST'")
-
-    // Major fixed/configured NSE public holidays (extendable via runtime config)
-    private val DEFAULT_NSE_HOLIDAYS: Set<LocalDate> = setOf(
-        LocalDate.of(2026, 1, 26),  // Republic Day
-        LocalDate.of(2026, 3, 3),   // Holi
-        LocalDate.of(2026, 4, 3),   // Good Friday
-        LocalDate.of(2026, 4, 14),  // Dr. Ambedkar Jayanti
-        LocalDate.of(2026, 5, 1),   // Maharashtra Day
-        LocalDate.of(2026, 8, 15),  // Independence Day
-        LocalDate.of(2026, 10, 2),  // Mahatma Gandhi Jayanti
-        LocalDate.of(2026, 11, 9),  // Diwali Balipratipada
-        LocalDate.of(2026, 11, 24), // Guru Nanak Jayanti
-        LocalDate.of(2026, 12, 25)  // Christmas
+    // Major NSE exchange holidays formatted as "yyyy-MM-dd"
+    private val DEFAULT_NSE_HOLIDAYS: Set<String> = setOf(
+        "2026-01-26", // Republic Day
+        "2026-03-03", // Holi
+        "2026-04-03", // Good Friday
+        "2026-04-14", // Dr. Ambedkar Jayanti
+        "2026-05-01", // Maharashtra Day
+        "2026-08-15", // Independence Day
+        "2026-10-02", // Mahatma Gandhi Jayanti
+        "2026-11-09", // Diwali Balipratipada
+        "2026-11-24", // Guru Nanak Jayanti
+        "2026-12-25"  // Christmas
     )
 
     enum class MarketSessionState {
@@ -45,41 +39,69 @@ object NseSessionCalendar {
         WEEKEND_OR_HOLIDAY
     }
 
-    fun toZonedIst(epochMs: Long): ZonedDateTime =
-        Instant.ofEpochMilli(epochMs).atZone(IST_ZONE)
+    fun newIstCalendar(epochMs: Long): Calendar =
+        Calendar.getInstance(IST_TIMEZONE, Locale.US).apply { timeInMillis = epochMs }
 
-    fun formatIst(epochMs: Long): String =
-        toZonedIst(epochMs).format(TIMESTAMP_FORMAT)
+    fun istEpochMs(year: Int, month1Based: Int, day: Int, hour24: Int = 9, minute: Int = 15, second: Int = 0): Long {
+        val cal = Calendar.getInstance(IST_TIMEZONE, Locale.US)
+        cal.set(Calendar.YEAR, year)
+        cal.set(Calendar.MONTH, month1Based - 1)
+        cal.set(Calendar.DAY_OF_MONTH, day)
+        cal.set(Calendar.HOUR_OF_DAY, hour24)
+        cal.set(Calendar.MINUTE, minute)
+        cal.set(Calendar.SECOND, second)
+        cal.set(Calendar.MILLISECOND, 0)
+        return cal.timeInMillis
+    }
 
-    fun tradingDateIst(epochMs: Long): String =
-        toZonedIst(epochMs).toLocalDate().format(DATE_FORMAT)
+    fun formatIst(epochMs: Long): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'IST'", Locale.US).apply {
+            timeZone = IST_TIMEZONE
+        }
+        return fmt.format(epochMs)
+    }
+
+    fun formatKiteQueryParam(epochMs: Long): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply {
+            timeZone = IST_TIMEZONE
+        }
+        return fmt.format(epochMs)
+    }
+
+    fun tradingDateIst(epochMs: Long): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = IST_TIMEZONE
+        }
+        return fmt.format(epochMs)
+    }
 
     fun hourIst(epochMs: Long): Int =
-        toZonedIst(epochMs).hour
+        newIstCalendar(epochMs).get(Calendar.HOUR_OF_DAY)
 
-    fun isTradingDay(date: LocalDate, extraHolidays: Set<LocalDate> = emptySet()): Boolean {
-        if (date.dayOfWeek == DayOfWeek.SATURDAY || date.dayOfWeek == DayOfWeek.SUNDAY) {
-            return false
-        }
-        return date !in DEFAULT_NSE_HOLIDAYS && date !in extraHolidays
+    fun isTradingDayEpoch(epochMs: Long, extraHolidays: Set<String> = emptySet()): Boolean {
+        val cal = newIstCalendar(epochMs)
+        val dow = cal.get(Calendar.DAY_OF_WEEK)
+        if (dow == Calendar.SATURDAY || dow == Calendar.SUNDAY) return false
+        val dateKey = tradingDateIst(epochMs)
+        return dateKey !in DEFAULT_NSE_HOLIDAYS && dateKey !in extraHolidays
     }
 
     fun getSessionState(
         epochMs: Long,
         closingCutoffMinutes: Int = 20,
-        extraHolidays: Set<LocalDate> = emptySet()
+        extraHolidays: Set<String> = emptySet()
     ): MarketSessionState {
-        val zdt = toZonedIst(epochMs)
-        if (!isTradingDay(zdt.toLocalDate(), extraHolidays)) {
+        if (!isTradingDayEpoch(epochMs, extraHolidays)) {
             return MarketSessionState.WEEKEND_OR_HOLIDAY
         }
-        val time = zdt.toLocalTime()
-        val cutoffStart = MARKET_CLOSE_TIME.minusMinutes(closingCutoffMinutes.toLong().coerceAtLeast(1L))
+        val cal = newIstCalendar(epochMs)
+        val minutesOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        val cutoffStart = CLOSE_MINUTES - closingCutoffMinutes.coerceAtLeast(1)
         return when {
-            time.isBefore(PRE_OPEN_START) -> MarketSessionState.POST_MARKET_CLOSED
-            time.isBefore(MARKET_OPEN_TIME) -> MarketSessionState.PRE_OPEN
-            !time.isBefore(MARKET_CLOSE_TIME) -> MarketSessionState.POST_MARKET_CLOSED
-            !time.isBefore(cutoffStart) -> MarketSessionState.CLOSING_CUTOFF_WINDOW
+            minutesOfDay < PRE_OPEN_MINUTES -> MarketSessionState.POST_MARKET_CLOSED
+            minutesOfDay < OPEN_MINUTES -> MarketSessionState.PRE_OPEN
+            minutesOfDay >= CLOSE_MINUTES -> MarketSessionState.POST_MARKET_CLOSED
+            minutesOfDay >= cutoffStart -> MarketSessionState.CLOSING_CUTOFF_WINDOW
             else -> MarketSessionState.REGULAR_OPEN
         }
     }
@@ -89,20 +111,31 @@ object NseSessionCalendar {
         return state == MarketSessionState.REGULAR_OPEN || state == MarketSessionState.CLOSING_CUTOFF_WINDOW
     }
 
-    fun isEntryPermittedInSession(epochMs: Long, closingCutoffMinutes: Int = 20): Boolean {
-        return getSessionState(epochMs, closingCutoffMinutes) == MarketSessionState.REGULAR_OPEN
+    fun isEntryPermittedInSession(epochMs: Long, closingCutoffMinutes: Int = 20): Boolean =
+        getSessionState(epochMs, closingCutoffMinutes) == MarketSessionState.REGULAR_OPEN
+
+    fun sessionCloseMsForDay(epochMs: Long): Long {
+        val cal = newIstCalendar(epochMs)
+        cal.set(Calendar.HOUR_OF_DAY, 15)
+        cal.set(Calendar.MINUTE, 30)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        return cal.timeInMillis
     }
 
     /**
-     * Aligns an arbitrary epoch timestamp in IST to the NSE session-anchored candle open boundary.
-     * NSE opens at 09:15 IST, so 15m bars start at 09:15, 09:30, 09:45... and 1h bars start at 09:15, 10:15...
+     * Aligns an epoch timestamp in IST to the NSE 09:15 IST session-anchored candle open boundary.
      */
     fun alignToCandleOpenMs(epochMs: Long, durationMs: Long): Long {
-        val zdt = toZonedIst(epochMs)
+        val cal = newIstCalendar(epochMs)
+        cal.set(Calendar.HOUR_OF_DAY, 9)
+        cal.set(Calendar.MINUTE, 15)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        val sessionOpenMs = cal.timeInMillis
         if (durationMs >= 24L * 60L * 60_000L) {
-            return zdt.toLocalDate().atTime(MARKET_OPEN_TIME).atZone(IST_ZONE).toInstant().toEpochMilli()
+            return sessionOpenMs
         }
-        val sessionOpenMs = zdt.toLocalDate().atTime(MARKET_OPEN_TIME).atZone(IST_ZONE).toInstant().toEpochMilli()
         if (epochMs < sessionOpenMs) {
             val delta = sessionOpenMs - epochMs
             val bucketsBack = (delta + durationMs - 1) / durationMs

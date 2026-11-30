@@ -7,8 +7,7 @@ import com.tradeos.ai.core.model.Timeframe
 import com.tradeos.ai.core.time.NseSessionCalendar
 import java.io.BufferedReader
 import java.io.InputStreamReader
-import java.time.LocalDate
-import java.time.LocalTime
+import java.util.Calendar
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -16,10 +15,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Clearly-labelled Offline Historical Dataset Loader for NSE:NIFTYBEES (Sections 5 & 17).
- * NEVER claims to be live data: every candle produced or parsed is strictly tagged
- * [DataSourceTag.HISTORICAL_REPLAY] so offline mode, deterministic replay, and walk-forward
- * backtesting operate reliably when Zerodha credentials are not yet configured.
+ * Clearly-labelled Offline Historical Dataset Loader for NSE:NIFTYBEES (API 21+ compatible).
  */
 object OfflineHistoricalDatasetLoader {
 
@@ -79,40 +75,41 @@ object OfflineHistoricalDatasetLoader {
         return candles.sortedBy { it.openTimeMs }
     }
 
-    /**
-     * Generates a 100% deterministic, reproducible 10-session (250 x 15-minute bars) historical
-     * benchmark dataset for NSE:NIFTYBEES (₹262–₹276 range) spanning trend, consolidation,
-     * breakout, pullback, and mean-reversion regimes. Strictly labelled HISTORICAL_REPLAY.
-     */
     fun buildDeterministicHistoricalBenchmarkSeries(
-        endSessionDate: LocalDate = LocalDate.of(2026, 11, 27),
+        endYear: Int = 2026,
+        endMonth1Based: Int = 11,
+        endDay: Int = 27,
         sessionsCount: Int = 10
     ): List<Candle> {
-        val tradingDays = mutableListOf<LocalDate>()
-        var cursor = endSessionDate
-        while (tradingDays.size < sessionsCount) {
-            if (NseSessionCalendar.isTradingDay(cursor)) {
-                tradingDays.add(cursor)
-            }
-            cursor = cursor.minusDays(1)
+        val sessionOpenEpochs = mutableListOf<Long>()
+        val cursor = Calendar.getInstance(NseSessionCalendar.IST_TIMEZONE).apply {
+            set(Calendar.YEAR, endYear)
+            set(Calendar.MONTH, endMonth1Based - 1)
+            set(Calendar.DAY_OF_MONTH, endDay)
+            set(Calendar.HOUR_OF_DAY, 9)
+            set(Calendar.MINUTE, 15)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
         }
-        tradingDays.sort()
+
+        while (sessionOpenEpochs.size < sessionsCount) {
+            val ts = cursor.timeInMillis
+            if (NseSessionCalendar.isTradingDayEpoch(ts)) {
+                sessionOpenEpochs.add(ts)
+            }
+            cursor.add(Calendar.DAY_OF_MONTH, -1)
+        }
+        sessionOpenEpochs.sort()
 
         val result = ArrayList<Candle>(sessionsCount * 25)
         var price = 264.50
         var barCounter = 0
 
-        for ((dayIdx, date) in tradingDays.withIndex()) {
-            // 25 completed 15-minute bars per NSE session: 09:15 IST through 15:30 IST
+        for ((dayIdx, dayOpenMs) in sessionOpenEpochs.withIndex()) {
             for (slot in 0 until 25) {
-                val barOpenZdt = date.atTime(LocalTime.of(9, 15)).plusMinutes((slot * 15).toLong())
-                    .atZone(NseSessionCalendar.IST_ZONE)
-                val openMs = barOpenZdt.toInstant().toEpochMilli()
+                val openMs = dayOpenMs + slot * Timeframe.M15.durationMs
                 val closeMs = openMs + Timeframe.M15.durationMs
 
-                // Multi-regime deterministic trajectory:
-                // Days 0-2: steady bullish trend, Days 3-4: range consolidation,
-                // Days 5-6: breakout + bull pullback, Days 7-8: high-vol reversal, Day 9: recovery trend
                 val regimeDrift = when (dayIdx) {
                     0, 1, 2 -> 0.085
                     3, 4 -> if (slot % 2 == 0) 0.04 else -0.042
@@ -129,8 +126,8 @@ object OfflineHistoricalDatasetLoader {
                 val low = roundPaise((min(open, close) - wickDn).coerceAtLeast(199.0))
 
                 val sessionUShape = when {
-                    slot < 3 -> 1.65 // Opening auction volume surge
-                    slot > 21 -> 1.50 // Closing window institutional volume
+                    slot < 3 -> 1.65
+                    slot > 21 -> 1.50
                     else -> 1.0
                 }
                 val breakoutSurge = if (dayIdx == 5 && slot in 2..5) 1.85 else 1.0

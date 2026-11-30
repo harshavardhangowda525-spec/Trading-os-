@@ -196,11 +196,7 @@ class CandleAggregator(
             val result = mutableListOf<Candle>()
             for ((bucketOpen, bars) in grouped) {
                 val bucketClose = if (targetTimeframe == Timeframe.D1) {
-                    val date = NseSessionCalendar.toZonedIst(bucketOpen).toLocalDate()
-                    date.atTime(NseSessionCalendar.MARKET_CLOSE_TIME)
-                        .atZone(NseSessionCalendar.IST_ZONE)
-                        .toInstant()
-                        .toEpochMilli()
+                    NseSessionCalendar.sessionCloseMsForDay(bucketOpen)
                 } else {
                     bucketOpen + targetTimeframe.durationMs
                 }

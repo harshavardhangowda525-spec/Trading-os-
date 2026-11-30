@@ -1,6 +1,7 @@
 package com.tradeos.ai.ui
 
 import android.Manifest
+import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -25,10 +26,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.lifecycleScope
 import com.tradeos.ai.TradeOsApplication
 import com.tradeos.ai.core.device.DeviceCompatibilityInspector
 import com.tradeos.ai.core.model.DataFeedMode
@@ -43,8 +40,11 @@ import com.tradeos.ai.domain.replay.HistoricalReplayEngine
 import com.tradeos.ai.service.MarketMonitorForegroundService
 import com.tradeos.ai.ui.chart.CandlestickChartView
 import com.tradeos.ai.ui.chart.EquityCurveView
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -61,7 +61,9 @@ import java.io.File
  * 5. Historical Replay & Backtest (Step/Play/Speed, Causal Zero-Leakage Replay, Walk-Forward & Pre-flight Cost)
  * 6. EOD Reports & Settings (End-of-Day Intelligence, Keystore API Keys, Dynamic Haiku Discovery, Tablet Diagnostics)
  */
-class CommandCentreActivity : AppCompatActivity() {
+class CommandCentreActivity : Activity() {
+
+    private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private enum class WorkspaceTab(val title: String) {
         COMMAND_CENTRE("1. COMMAND CENTRE"),
@@ -111,8 +113,8 @@ class CommandCentreActivity : AppCompatActivity() {
 
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= 33) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
             }
         }
     }
@@ -1097,6 +1099,7 @@ class CommandCentreActivity : AppCompatActivity() {
     override fun onDestroy() {
         replayAutoPlayJob?.cancel()
         uiRefreshJob?.cancel()
+        lifecycleScope.cancel()
         super.onDestroy()
     }
 

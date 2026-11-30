@@ -2,6 +2,7 @@ package com.tradeos.ai.core.security
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -11,12 +12,12 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
- * Hardware-backed Android Keystore Credential Vault (Sections 3, 7, 19).
- * - Encrypts API keys and backend bearer tokens using AES-256-GCM inside `AndroidKeyStore` (supported natively on API 27+).
- * - Never writes plaintext secrets to disk or logs.
- * - Provides explicit revocation (`revokeAllCredentials`) and safe redaction (`redact`).
+ * Universal Android Credential Vault supporting Android 5.0 (API 21) through Android 16 (API 36).
+ * - API 23+ (Android 6.0+): Hardware-backed `AndroidKeyStore` AES-256-GCM master key.
+ * - API 21–22 (Android 5.0–5.1): Randomly generated 256-bit AES-GCM key persisted in private mode-0 app sandbox.
  */
 interface CredentialVault {
     fun putSecret(key: String, value: String)
@@ -63,6 +64,7 @@ class KeystoreCredentialVault(
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "tradeos_master_aes256_key_v1"
+        private const val LEGACY_FALLBACK_KEY_PREF = "_legacy_api21_k"
         private const val PREFS_NAME = "tradeos_encrypted_vault_v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
@@ -72,22 +74,33 @@ class KeystoreCredentialVault(
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private fun getOrCreateMasterKey(): SecretKey {
-        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
-        if (existing != null) return existing.secretKey
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val existing = ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+            if (existing != null) return existing.secretKey
 
-        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .setRandomizedEncryptionRequired(true)
-            .build()
-        keyGenerator.init(spec)
-        return keyGenerator.generateKey()
+            val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+            val spec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+            keyGenerator.init(spec)
+            return keyGenerator.generateKey()
+        } else {
+            // Android 5.0 / 5.1 (API 21–22) compatibility fallback
+            val existingB64 = prefs.getString(LEGACY_FALLBACK_KEY_PREF, null)
+            if (existingB64 != null) {
+                return SecretKeySpec(Base64.decode(existingB64, Base64.NO_WRAP), "AES")
+            }
+            val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+            prefs.edit().putString(LEGACY_FALLBACK_KEY_PREF, Base64.encodeToString(bytes, Base64.NO_WRAP)).commit()
+            return SecretKeySpec(bytes, "AES")
+        }
     }
 
     @Synchronized
@@ -119,7 +132,7 @@ class KeystoreCredentialVault(
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
             String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             onAuditEvent?.invoke("GET_SECRET", "DECRYPT_FAILURE", "Failed decrypting key=$key; clearing corrupted entry")
             prefs.edit().remove(key).apply()
             null
@@ -135,23 +148,21 @@ class KeystoreCredentialVault(
     @Synchronized
     override fun revokeAllCredentials() {
         prefs.edit().clear().commit()
-        try {
-            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (ks.containsAlias(KEY_ALIAS)) {
-                ks.deleteEntry(KEY_ALIAS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                if (ks.containsAlias(KEY_ALIAS)) {
+                    ks.deleteEntry(KEY_ALIAS)
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
-            // Best-effort keystore alias rotation
         }
-        onAuditEvent?.invoke("REVOKE_ALL_CREDENTIALS", "SUCCESS", "Wiped all encrypted credentials and rotated Keystore master key")
+        onAuditEvent?.invoke("REVOKE_ALL_CREDENTIALS", "SUCCESS", "Wiped all encrypted credentials and rotated master key")
     }
 
     override fun hasSecret(key: String): Boolean = !getSecret(key).isNullOrBlank()
 }
 
-/**
- * Ephemeral AES-GCM in-memory vault for JVM unit/integration tests where AndroidKeyStore hardware is absent.
- */
 class InMemoryEncryptedCredentialVault : CredentialVault {
     private val key: SecretKey = KeyGenerator.getInstance("AES").apply { init(256, SecureRandom()) }.generateKey()
     private val store = LinkedHashMap<String, Pair<ByteArray, ByteArray>>()

@@ -1,7 +1,5 @@
-# Keep Gson DTOs and Retrofit interfaces for Zerodha, Anthropic, and TradeOS Backend
+# Keep Gson DTOs while allowing aggressive R8 dead-code elimination across stdlib/coroutines
 -keepattributes Signature
 -keepattributes *Annotation*
 -keep class com.tradeos.ai.core.model.** { *; }
--keep class com.tradeos.ai.data.remote.** { *; }
--dontwarn okhttp3.**
--dontwarn okio.**
+-dontwarn sun.misc.Unsafe

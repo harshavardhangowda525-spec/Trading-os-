@@ -66,7 +66,9 @@ class TradeOsComprehensiveSuiteTest {
     @Test
     fun `quant indicators compute accurate EMA SMA RSI MACD VWAP ATR Bollinger without lookahead`() {
         val candles = OfflineHistoricalDatasetLoader.buildDeterministicHistoricalBenchmarkSeries(
-            endSessionDate = LocalDate.of(2026, 11, 27),
+            endYear = 2026,
+            endMonth1Based = 11,
+            endDay = 27,
             sessionsCount = 10
         )
         assertEquals(250, candles.size)
@@ -138,8 +140,8 @@ class TradeOsComprehensiveSuiteTest {
             """.trimIndent()
             server.enqueue(MockResponse().setResponseCode(200).setBody(histJson))
 
-            val nowIst = ZonedDateTime.of(LocalDate.of(2026, 11, 27), LocalTime.of(12, 0), NseSessionCalendar.IST_ZONE)
-            val histRes = adapter.fetchHistoricalCandles(2707457L, "NIFTYBEES", "NSE", Timeframe.M15, nowIst.minusHours(3), nowIst)
+            val nowIstMs = NseSessionCalendar.istEpochMs(2026, 11, 27, 12, 0)
+            val histRes = adapter.fetchHistoricalCandles(2707457L, "NIFTYBEES", "NSE", Timeframe.M15, nowIstMs - 3 * 3600_000L, nowIstMs)
             assertTrue(histRes is ZerodhaKiteAdapter.AdapterResult.Success)
             val parsedCandles = (histRes as ZerodhaKiteAdapter.AdapterResult.Success).value
             assertEquals(2, parsedCandles.size)
@@ -177,8 +179,7 @@ class TradeOsComprehensiveSuiteTest {
     @Test
     fun `candle aggregator constructs 15m NSE aligned candles and ignores stale ticks`() {
         val agg = CandleAggregator(2707457L, "NIFTYBEES", "NSE", Timeframe.M15)
-        val baseOpenMs = ZonedDateTime.of(LocalDate.of(2026, 11, 27), LocalTime.of(9, 15), NseSessionCalendar.IST_ZONE)
-            .toInstant().toEpochMilli()
+        val baseOpenMs = NseSessionCalendar.istEpochMs(2026, 11, 27, 9, 15)
 
         val t1 = MarketTick(2707457L, "NIFTYBEES", 265.00, 100, 1000, 265.0, baseOpenMs + 10_000L, baseOpenMs + 10_000L, DataSourceTag.ZERODHA_LIVE)
         val t2 = MarketTick(2707457L, "NIFTYBEES", 266.20, 200, 1300, 265.5, baseOpenMs + 300_000L, baseOpenMs + 300_000L, DataSourceTag.ZERODHA_LIVE)
@@ -319,8 +320,7 @@ class TradeOsComprehensiveSuiteTest {
     // 6. Simulated Broker Calculations: Slippage Clamping, Fees, OCO Conservative Tie-Break
     @Test
     fun `simulated broker clamps slippage inside bar models NSE fees and applies conservative SL tiebreak`() {
-        val barTime = ZonedDateTime.of(LocalDate.of(2026, 11, 27), LocalTime.of(10, 30), NseSessionCalendar.IST_ZONE)
-            .toInstant().toEpochMilli()
+        val barTime = NseSessionCalendar.istEpochMs(2026, 11, 27, 10, 30)
         val entryCandle = Candle(2707457L, "NIFTYBEES", "NSE", Timeframe.M15, barTime - 900_000L, barTime, 270.0, 270.50, 269.80, 270.20, 50_000L)
         val signal = StrategySignal(
             correlationId = "corr_broker_1",
@@ -394,8 +394,7 @@ class TradeOsComprehensiveSuiteTest {
         val risk = DeterministicRiskEngine()
 
         // 15:20 IST is inside the final 20-minute closing cutoff before 15:30 IST!
-        val lateSessionMs = ZonedDateTime.of(LocalDate.of(2026, 11, 27), LocalTime.of(15, 20), NseSessionCalendar.IST_ZONE)
-            .toInstant().toEpochMilli()
+        val lateSessionMs = NseSessionCalendar.istEpochMs(2026, 11, 27, 15, 20)
         val sig = StrategySignal(
             correlationId = "dup_check_1",
             strategyId = StrategyId.BREAKOUT,

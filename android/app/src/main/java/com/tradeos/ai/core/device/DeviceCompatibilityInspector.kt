@@ -37,7 +37,11 @@ object DeviceCompatibilityInspector {
         val freeBytes = stat.availableBlocksLong * stat.blockSizeLong
 
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val ignoringDoze = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+        val ignoringDoze = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+        } else {
+            true
+        }
 
         val swDp = context.resources.configuration.smallestScreenWidthDp
         val note = if (ignoringDoze) {

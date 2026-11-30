@@ -10,14 +10,16 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
-import androidx.core.app.NotificationCompat
 import com.tradeos.ai.R
 import com.tradeos.ai.TradeOsApplication
+import com.tradeos.ai.core.model.ConnectionHealth
 import com.tradeos.ai.core.model.DataFeedMode
 import com.tradeos.ai.core.model.Timeframe
 import com.tradeos.ai.core.time.NseSessionCalendar
+import com.tradeos.ai.data.zerodha.ZerodhaKiteAdapter
 import com.tradeos.ai.domain.quant.CandleAggregator
 import com.tradeos.ai.ui.CommandCentreActivity
 import kotlinx.coroutines.CoroutineScope
@@ -28,15 +30,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.time.ZonedDateTime
 
 /**
- * Persistent Market Monitoring Foreground Service (Section 4 & Section 12).
- *
- * - Runs with a visible persistent notification across Android 8.1 (API 27) through Android 15/16 (API 35/36).
- * - Automatically recovers market WebSocket & historical synchronization when network connectivity returns.
- * - Executes the 15-step autonomous monitoring loop during NSE sessions without continuous user prompting.
- * - Never falsely claims operation when stopped, offline, or restricted by OS shutdown.
+ * Persistent Market Monitoring Foreground Service (Universal Android 5.0 API 21 – API 36 Edition).
+ * Zero AndroidX dependency bloat: uses framework `Notification.Builder` directly.
  */
 class MarketMonitorForegroundService : Service() {
 
@@ -96,7 +93,12 @@ class MarketMonitorForegroundService : Service() {
             ACTION_STOP -> {
                 isRunning = false
                 app.zerodhaAdapter.disconnectWebSocket()
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    stopForeground(true)
+                }
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -119,13 +121,7 @@ class MarketMonitorForegroundService : Service() {
 
     private fun startAutonomousMonitorLoop(app: TradeOsApplication) {
         if (monitorLoopJob?.isActive == true) return
-
-        val aggregator = CandleAggregator(
-            instrumentToken = 2707457L,
-            symbol = "NIFTYBEES",
-            exchange = "NSE",
-            timeframe = Timeframe.M15
-        )
+        val aggregator = CandleAggregator(2707457L, "NIFTYBEES", "NSE", Timeframe.M15)
 
         tickCollectorJob?.cancel()
         tickCollectorJob = serviceScope.launch {
@@ -158,15 +154,14 @@ class MarketMonitorForegroundService : Service() {
                 if (app.zerodhaAdapter.hasCredentials() && NseSessionCalendar.isMarketOpenForMonitoring(nowMs)) {
                     app.repository.logActivity("MARKET_DATA", "Retrieving market data (NSE:NIFTYBEES Live Kite)", "{}", "INFO", nowMs = nowMs)
                     when (val instRes = app.zerodhaAdapter.resolveNiftyBeesInstrument()) {
-                        is com.tradeos.ai.data.zerodha.ZerodhaKiteAdapter.AdapterResult.Success -> {
+                        is ZerodhaKiteAdapter.AdapterResult.Success -> {
                             val token = instRes.value.instrumentToken
-                            if (app.zerodhaAdapter.connectionHealth.value != com.tradeos.ai.core.model.ConnectionHealth.CONNECTED) {
+                            if (app.zerodhaAdapter.connectionHealth.value != ConnectionHealth.CONNECTED) {
                                 app.zerodhaAdapter.connectWebSocket(listOf(token))
                             }
-                            val toIst = ZonedDateTime.now(NseSessionCalendar.IST_ZONE)
-                            val fromIst = toIst.minusDays(7)
-                            val hist = app.zerodhaAdapter.fetchHistoricalCandles(token, "NIFTYBEES", "NSE", Timeframe.M15, fromIst, toIst)
-                            if (hist is com.tradeos.ai.data.zerodha.ZerodhaKiteAdapter.AdapterResult.Success && hist.value.isNotEmpty()) {
+                            val fromMs = nowMs - (7L * 24L * 3600_000L)
+                            val hist = app.zerodhaAdapter.fetchHistoricalCandles(token, "NIFTYBEES", "NSE", Timeframe.M15, fromMs, nowMs)
+                            if (hist is ZerodhaKiteAdapter.AdapterResult.Success && hist.value.isNotEmpty()) {
                                 app.repository.updateEngineFlags(dataFeedMode = DataFeedMode.ZERODHA_LIVE)
                                 app.coordinator.runAutonomousCycle(hist.value, nowMs)
                                 val ltp = hist.value.last().close
@@ -176,7 +171,7 @@ class MarketMonitorForegroundService : Service() {
                                 )
                             }
                         }
-                        is com.tradeos.ai.data.zerodha.ZerodhaKiteAdapter.AdapterResult.SessionExpired -> {
+                        is ZerodhaKiteAdapter.AdapterResult.SessionExpired -> {
                             app.repository.updateEngineFlags(dataFeedMode = DataFeedMode.OFFLINE_PAUSED)
                             app.repository.logActivity("SECURITY", instRes.message, "{}", "WARNING", nowMs = nowMs)
                             updateNotification("TradeOS AI — Zerodha Session Expired", "Re-authenticate Kite token in Settings.")
@@ -187,7 +182,6 @@ class MarketMonitorForegroundService : Service() {
                     }
                     delay(30_000L)
                 } else {
-                    // Outside NSE hours or operating in Offline Historical Replay mode
                     val modeLabel = if (app.zerodhaAdapter.hasCredentials()) "NSE $session" else "OFFLINE REPLAY MODE"
                     val openCount = app.repository.getOpenPositions().size
                     updateNotification(
@@ -208,7 +202,7 @@ class MarketMonitorForegroundService : Service() {
                 serviceScope.launch {
                     if (app.zerodhaAdapter.hasCredentials() && NseSessionCalendar.isMarketOpenForMonitoring(System.currentTimeMillis())) {
                         val inst = app.zerodhaAdapter.resolveNiftyBeesInstrument()
-                        if (inst is com.tradeos.ai.data.zerodha.ZerodhaKiteAdapter.AdapterResult.Success) {
+                        if (inst is ZerodhaKiteAdapter.AdapterResult.Success) {
                             app.zerodhaAdapter.connectWebSocket(listOf(inst.value.instrumentToken))
                             app.repository.logActivity("MARKET_DATA", "Network restored — re-established Kite market stream", "{}", "INFO")
                         }
@@ -216,7 +210,13 @@ class MarketMonitorForegroundService : Service() {
                 }
             }
         }
-        runCatching { cm.registerDefaultNetworkCallback(cb) }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(cb)
+            } else {
+                cm.registerNetworkCallback(NetworkRequest.Builder().build(), cb)
+            }
+        }
         networkCallback = cb
     }
 
@@ -240,27 +240,41 @@ class MarketMonitorForegroundService : Service() {
     }
 
     private fun buildNotification(title: String, body: String): Notification {
+        val immutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
         val openIntent = PendingIntent.getActivity(
             this,
             0,
             Intent(this, CommandCentreActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or immutableFlag
         )
         val killIntent = PendingIntent.getService(
             this,
             1,
             Intent(this, MarketMonitorForegroundService::class.java).apply { action = ACTION_EMERGENCY_STOP },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or immutableFlag
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_tradeos_logo)
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+
+        builder.setSmallIcon(R.drawable.ic_tradeos_logo)
             .setContentTitle(title)
             .setContentText(body)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
-            .addAction(0, "EMERGENCY STOP", killIntent)
-            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            builder.addAction(Notification.Action.Builder(null, "EMERGENCY STOP", killIntent).build())
+        } else {
+            @Suppress("DEPRECATION")
+            builder.addAction(0, "EMERGENCY STOP", killIntent)
+        }
+        return builder.build()
     }
 
     override fun onDestroy() {
